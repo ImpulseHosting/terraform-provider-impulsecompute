@@ -531,8 +531,9 @@ func NewFirewallPolicyResource() resource.Resource { return &firewallPolicyResou
 type firewallPolicyModel struct {
 	ID         types.String `tfsdk:"id"`
 	Name       types.String `tfsdk:"name"`
+	Mode       types.String `tfsdk:"mode"`
 	AllowHosts types.List   `tfsdk:"allow_hosts"`
-	DenyHosts  types.List   `tfsdk:"deny_hosts"`
+	Revision   types.String `tfsdk:"revision"`
 }
 
 func (r *firewallPolicyResource) Metadata(_ context.Context, req resource.MetadataRequest, resp *resource.MetadataResponse) {
@@ -545,8 +546,9 @@ func (r *firewallPolicyResource) Schema(_ context.Context, _ resource.SchemaRequ
 		Attributes: map[string]schema.Attribute{
 			"id":          schema.StringAttribute{Computed: true, PlanModifiers: []planmodifier.String{stringplanmodifier.UseStateForUnknown()}},
 			"name":        schema.StringAttribute{Required: true, PlanModifiers: []planmodifier.String{stringplanmodifier.RequiresReplace()}},
-			"allow_hosts": schema.ListAttribute{Optional: true, ElementType: types.StringType},
-			"deny_hosts":  schema.ListAttribute{Optional: true, ElementType: types.StringType},
+			"mode":        schema.StringAttribute{Optional: true, Computed: true, Default: stringdefault.StaticString("allowlist"), Description: "Policy mode: open, allowlist, or none."},
+			"allow_hosts": schema.ListAttribute{Optional: true, ElementType: types.StringType, Description: "Allowed egress hostnames or IPv4:port entries when mode is allowlist."},
+			"revision":    schema.StringAttribute{Computed: true, Description: "Server revision token used for optimistic concurrency on updates."},
 		},
 	}
 }
@@ -555,31 +557,37 @@ func (r *firewallPolicyResource) Configure(_ context.Context, req resource.Confi
 	r.cl = getClient(req, resp)
 }
 
-func (r *firewallPolicyResource) putPolicy(ctx context.Context, m *firewallPolicyModel) error {
-	var allow, deny []string
-	if !m.AllowHosts.IsNull() && !m.AllowHosts.IsUnknown() {
-		_ = m.AllowHosts.ElementsAs(ctx, &allow, false)
-	}
-	if !m.DenyHosts.IsNull() && !m.DenyHosts.IsUnknown() {
-		_ = m.DenyHosts.ElementsAs(ctx, &deny, false)
-	}
-	return r.cl.Do(ctx, "PUT", "/firewall-policies/"+url.PathEscape(m.Name.ValueString()), nil, map[string]any{
-		"allow": allow,
-		"deny":  deny,
-	}, nil)
-}
-
 func (r *firewallPolicyResource) Create(ctx context.Context, req resource.CreateRequest, resp *resource.CreateResponse) {
 	var plan firewallPolicyModel
 	resp.Diagnostics.Append(req.Plan.Get(ctx, &plan)...)
 	if resp.Diagnostics.HasError() {
 		return
 	}
-	if err := r.putPolicy(ctx, &plan); err != nil {
+	var allow []string
+	if !plan.AllowHosts.IsNull() && !plan.AllowHosts.IsUnknown() {
+		_ = plan.AllowHosts.ElementsAs(ctx, &allow, false)
+	}
+	payload := map[string]any{
+		"name": plan.Name.ValueString(),
+		"mode": plan.Mode.ValueString(),
+	}
+	if len(allow) > 0 {
+		payload["allow"] = allow
+	}
+	var out struct {
+		Name     string `json:"name"`
+		Mode     string `json:"mode"`
+		Revision string `json:"revision"`
+	}
+	if err := r.cl.Do(ctx, "POST", "/firewall-policies", nil, payload, &out); err != nil {
 		resp.Diagnostics.AddError("Create firewall policy failed", err.Error())
 		return
 	}
 	plan.ID = plan.Name
+	if out.Mode != "" {
+		plan.Mode = types.StringValue(out.Mode)
+	}
+	plan.Revision = types.StringValue(out.Revision)
 	resp.Diagnostics.Append(resp.State.Set(ctx, &plan)...)
 }
 
@@ -589,7 +597,11 @@ func (r *firewallPolicyResource) Read(ctx context.Context, req resource.ReadRequ
 	if resp.Diagnostics.HasError() {
 		return
 	}
-	var out map[string]any
+	var out struct {
+		Name     string `json:"name"`
+		Mode     string `json:"mode"`
+		Revision string `json:"revision"`
+	}
 	err := r.cl.Do(ctx, "GET", "/firewall-policies/"+url.PathEscape(state.Name.ValueString()), nil, nil, &out)
 	if client.IsNotFound(err) {
 		resp.State.RemoveResource(ctx)
@@ -599,6 +611,10 @@ func (r *firewallPolicyResource) Read(ctx context.Context, req resource.ReadRequ
 		resp.Diagnostics.AddError("Read firewall policy failed", err.Error())
 		return
 	}
+	if out.Mode != "" {
+		state.Mode = types.StringValue(out.Mode)
+	}
+	state.Revision = types.StringValue(out.Revision)
 	resp.Diagnostics.Append(resp.State.Set(ctx, &state)...)
 }
 
@@ -609,11 +625,31 @@ func (r *firewallPolicyResource) Update(ctx context.Context, req resource.Update
 	if resp.Diagnostics.HasError() {
 		return
 	}
-	if err := r.putPolicy(ctx, &plan); err != nil {
+	var allow []string
+	if !plan.AllowHosts.IsNull() && !plan.AllowHosts.IsUnknown() {
+		_ = plan.AllowHosts.ElementsAs(ctx, &allow, false)
+	}
+	payload := map[string]any{
+		"name": plan.Name.ValueString(),
+		"mode": plan.Mode.ValueString(),
+	}
+	if len(allow) > 0 {
+		payload["allow"] = allow
+	}
+	var out struct {
+		Name     string `json:"name"`
+		Mode     string `json:"mode"`
+		Revision string `json:"revision"`
+	}
+	if err := r.cl.Do(ctx, "PUT", "/firewall-policies/"+url.PathEscape(plan.Name.ValueString()), nil, payload, &out); err != nil {
 		resp.Diagnostics.AddError("Update firewall policy failed", err.Error())
 		return
 	}
 	plan.ID = state.ID
+	if out.Mode != "" {
+		plan.Mode = types.StringValue(out.Mode)
+	}
+	plan.Revision = types.StringValue(out.Revision)
 	resp.Diagnostics.Append(resp.State.Set(ctx, &plan)...)
 }
 
